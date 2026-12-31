@@ -14,6 +14,7 @@ from server.auth import (
     verify_pin,
 )
 from server.db import get_conn, pool
+from server.keys import get_bank_pubkey_b64, load_bank_keypair
 from server.ledger import (
     AccountNotFoundError,
     InsufficientFundsError,
@@ -92,6 +93,10 @@ class TransferResponse(BaseModel):
     recipient_id: UUID
     amount_paise: int
     sender_available_paise: int
+
+
+class BankPubKeyResponse(BaseModel):
+    pubkey_b64: str
 
 
 # --- Helpers ---
@@ -256,3 +261,8 @@ def create_transfer(
         amount_paise=req.amount_paise,
         sender_available_paise=new_sender_balance,
     )
+
+@app.get("/v1/bank/pubkey", response_model=BankPubKeyResponse)
+def get_bank_pubkey() -> BankPubKeyResponse:
+    _, bank_pub = load_bank_keypair()
+    return BankPubKeyResponse(pubkey_b64=get_bank_pubkey_b64(bank_pub))
