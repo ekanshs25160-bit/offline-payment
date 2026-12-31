@@ -7,6 +7,7 @@ from fastapi import Depends, FastAPI, HTTPException, status
 import psycopg
 from pydantic import BaseModel, Field
 
+from core.crypto import b64url_decode, b64url_encode
 from server.auth import (
     create_access_token,
     get_current_account,
@@ -19,6 +20,7 @@ from server.ledger import (
     AccountNotFoundError,
     InsufficientFundsError,
     InvalidTransferError,
+    lock_escrow_and_issue_cert,
     online_transfer,
     seed_account,
 )
@@ -97,6 +99,19 @@ class TransferResponse(BaseModel):
 
 class BankPubKeyResponse(BaseModel):
     pubkey_b64: str
+
+
+class WalletLoadRequest(BaseModel):
+    amount_paise: int = Field(gt=0)
+    device_pubkey_b64: str
+    validity_days: int = Field(default=7, gt=0, le=30)
+
+
+class WalletLoadResponse(BaseModel):
+    cert_id: UUID
+    cert_b64: str
+    expires_at: datetime
+    grace_until: datetime
 
 
 # --- Helpers ---
@@ -266,3 +281,46 @@ def create_transfer(
 def get_bank_pubkey() -> BankPubKeyResponse:
     _, bank_pub = load_bank_keypair()
     return BankPubKeyResponse(pubkey_b64=get_bank_pubkey_b64(bank_pub))
+
+
+@app.post(
+    "/v1/wallet/load",
+    response_model=WalletLoadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def load_wallet(
+    req: WalletLoadRequest,
+    payer_id: UUID = Depends(get_current_account),
+    conn: psycopg.Connection = Depends(get_conn),
+) -> WalletLoadResponse:
+    try:
+        device_pubkey = b64url_decode(req.device_pubkey_b64)
+    except (ValueError, UnicodeEncodeError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Base64url device_pubkey_b64",
+        )
+
+    bank_priv, _ = load_bank_keypair()
+    try:
+        cert_id, cert_bytes, expires_at, grace_until = lock_escrow_and_issue_cert(
+            conn=conn,
+            bank_private_key=bank_priv,
+            payer_id=payer_id,
+            amount_paise=req.amount_paise,
+            device_pubkey=device_pubkey,
+            validity_days=req.validity_days,
+        )
+    except InvalidTransferError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+    except AccountNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except InsufficientFundsError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+
+    return WalletLoadResponse(
+        cert_id=cert_id,
+        cert_b64=b64url_encode(cert_bytes),
+        expires_at=expires_at,
+        grace_until=grace_until,
+    )
